@@ -1,0 +1,415 @@
+/*
+  The NATS store against a real server with JetStream (./test.sh starts
+  it): the checks every broker store passes, workers of two stores sharing
+  jobs, a worker woken at once, counting and clearing, delays, the
+  heartbeat that keeps long jobs, a store that closes with jobs in hand,
+  odd messages and names. Each test has its own stream, so they run at the
+  same time.
+*/
+
+import nats
+import queue
+import queue_nats
+import time
+
+let URL = "nats://127.0.0.1:54322"
+
+fn closed(s: queue.Store) {
+  let close = s.close
+  close()
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unavailable -> "Unavailable"
+    NotFound -> "NotFound"
+    _ -> "other: {e.message}"
+  }
+}
+
+fn done() -> queue.Finish {
+  queue.Finish("done", "", 0, true, 0, "")
+}
+
+// Claims until a job comes, for up to 10 seconds.
+fn claim_one(s: queue.Store, name: String) -> queue.Job! {
+  let claim = s.claim
+  for _ in 0..200 {
+    let got = claim(name, 1)?
+    if got.len() > 0 {
+      return got[0]
+    }
+    time.sleep(50)
+  }
+  NotFound("no job came")
+}
+
+// ================================================================ every broker's checks
+
+fn test_the_nats_store() -> ! {
+  let s = queue_nats.on_nats_with(URL, "check")?
+  assert_eq(s.name, "nats")
+  queue.check_broker(s)?
+  closed(s)
+}
+
+// The stream made by on_nats is used again by the next store.
+fn test_on_nats_and_its_stream() -> ! {
+  let s1 = queue_nats.on_nats(URL)?
+  let _ = queue.push(s1, queue.job("k", "montreal").on_queue("default_stream"))?
+  closed(s1)
+  let s2 = queue_nats.on_nats(URL)?
+  let j = claim_one(s2, "default_stream")?
+  assert_eq(j.payload, "montreal")
+  let finish = s2.finish
+  finish(j, done())?
+  closed(s2)
+}
+
+// ================================================================ workers
+
+// Two stores (as two programs would have), three workers each: every job
+// runs once.
+fn test_two_workers_never_run_the_same_job() -> ! {
+  let s1 = queue_nats.on_nats_with(URL, "two")?
+  let s2 = queue_nats.on_nats_with(URL, "two")?
+  let ran: Channel[String] = channel()
+  let record = fn(j: queue.Job) -> ! {
+    ran.send(j.payload)
+  }
+  for i in 0..40 {
+    let _ = queue.push(s1, queue.job("once", "job {i}").tries(1))?
+  }
+  let a = queue.worker(s1).handle("once", record).serve("default", 3).poll_every(20).start()?
+  let b = queue.worker(s2).handle("once", record).serve("default", 3).poll_every(20).start()?
+
+  var seen: Map[String, Int] = {}
+  var twice = 0
+  for _ in 0..40 {
+    let p = ran.receive_within(20_000) ?? panic("a job never ran")
+    if (seen[p] ?? 0) > 0 {
+      twice += 1
+    }
+    seen[p] = 1
+  }
+  a.stop()
+  b.stop()
+  assert_eq(seen.len(), 40)
+  assert_eq(twice, 0)
+  assert_eq(ran.receive_within(500) ?? "nothing more", "nothing more")
+  closed(s1)
+  closed(s2)
+}
+
+// A worker hears of a job pushed through its store at once: with a poll
+// every 60 seconds, it still runs within moments.
+fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
+  let s = queue_nats.on_nats_with(URL, "woken")?
+  let ran: Channel[String] = channel()
+  let r = queue.worker(s).handle("ok", fn(j: queue.Job) -> ! { ran.send(j.payload) }).serve("woken", 1).poll_every(60_000).start()?
+  time.sleep(200)
+  let _ = queue.push(s, queue.job("ok", "now").on_queue("woken"))?
+  assert_eq(ran.receive_within(5_000) ?? "nothing", "now")
+  r.stop()
+  closed(s)
+}
+
+// Asking to wake on queues, then not any more; closing the store tells the
+// workers still waiting.
+fn test_wake_stop_and_close() -> ! {
+  let s = queue_nats.on_nats_with(URL, "wake")?
+  let wake = s.wake
+  let first = wake(["a"])? ?? panic("no wake")
+  let second = wake(["b"])? ?? panic("no wake")
+  let stop = first.stop
+  stop()
+  let _ = queue.push(s, queue.job("k", "").on_queue("b"))?
+  assert_eq(second.ch.receive_within(5_000) ?? "nothing", "b")
+  assert_eq(first.ch.receive_within(1_000) ?? "closed", "closed")
+  closed(s)
+  assert_eq(second.ch.receive_within(1_000) ?? "closed", "closed")
+}
+
+// ================================================================ what JetStream keeps
+
+// Counts come from the stream (every program's jobs); clear purges a
+// queue's ready and waiting jobs, its dead ones, or both.
+fn test_counts_and_clear() -> ! {
+  let s = queue_nats.on_nats_with(URL, "counts")?
+  let _ = queue.push(s, queue.job("k", "1").on_queue("emails"))?
+  let _ = queue.push(s, queue.job("k", "2").on_queue("emails").delay(60_000))?
+  let _ = queue.push(s, queue.job("k", "3").on_queue("emails"))?
+  let _ = queue.push(s, queue.job("k", "4").on_queue("sms"))?
+  let claim = s.claim
+  let finish = s.finish
+  let taken = claim("emails", 1)?
+  finish(taken[0], queue.Finish("dead", "gone", 0, true, 1, ""))?
+  let running = claim("emails", 1)?
+
+  let c = queue.counts(s)?
+  assert_eq(c["emails/ready"] ?? 0, 1)
+  assert_eq(c["emails/running"] ?? 0, 1)
+  assert_eq(c["emails/dead"] ?? 0, 1)
+  assert_eq(c["sms/ready"] ?? 0, 1)
+
+  assert_eq(queue.clear(s, "emails", "dead")?, 1)
+  assert_eq(queue.clear(s, "sms", "ready")?, 1)
+  assert_eq(queue.clear(s, "", "done")?, 0)
+  finish(running[0], done())?
+  assert_eq(queue.clear(s, "", "")?, 1)
+  assert_eq(queue.counts(s)?.len(), 0)
+  closed(s)
+}
+
+// Looking up, listing and changing jobs by id: JetStream can't, and says
+// so.
+fn test_what_jetstream_cant_do() -> ! {
+  let s = queue_nats.on_nats_with(URL, "cant")?
+  let found = match queue.find(s, 1) {
+    ok(_) -> "found"
+    err(e) -> kind(e)
+  }
+  assert_eq(found, "Unavailable")
+  let listed = match queue.list(s, "ready", "", 10) {
+    ok(_) -> "listed"
+    err(e) -> kind(e)
+  }
+  assert_eq(listed, "Unavailable")
+  let change = s.change
+  let changed = match change(1, "retry") {
+    ok(_) -> "changed"
+    err(e) -> kind(e)
+  }
+  assert_eq(changed, "Unavailable")
+  let prune = s.prune
+  assert_eq(prune(0)?, 0)
+  closed(s)
+}
+
+// A job held longer than JetStream's 30 seconds stays with its worker: the
+// store's heartbeat (every 10 s) and touch say it's still being worked on.
+// Touching or finishing an id not held does nothing. After the store
+// closes, its heartbeat stops.
+fn test_a_long_job_and_the_heartbeat() -> ! {
+  let s = queue_nats.on_nats_with(URL, "beat")?
+  let _ = queue.push(s, queue.job("k", "long").with_timeout(120_000))?
+  let other = queue_nats.on_nats_with(URL, "beat")?
+  let claim = s.claim
+  let claim_other = other.claim
+  let touch = s.touch
+  let finish = s.finish
+  let j = claim("default", 1)? [0]
+  time.sleep(11_000)
+  touch(j.id, "still at it")?
+  touch(123, "not held")?
+  assert_eq(claim_other("default", 1)?.len(), 0)
+  finish(j, done())?
+  finish(j, done())?
+  closed(s)
+  closed(other)
+  time.sleep(11_000)
+}
+
+// A job held past its tries (its workers kept getting stuck) goes to the
+// dead subject.
+fn test_a_job_given_back_past_its_tries() -> ! {
+  let s = queue_nats.on_nats_with(URL, "tries")?
+  let _ = queue.push(s, queue.job("k", "stuck").tries(1).with_timeout(200))?
+  let claim = s.claim
+  let rescue = s.rescue
+  assert_eq(claim("default", 1)?.len(), 1)
+  time.sleep(400)
+  assert_eq(rescue(0)?, 1)
+  var dead = 0
+  for _ in 0..100 {
+    assert_eq(claim("default", 1)?.len(), 0)
+    dead = (queue.counts(s)?)["default/dead"] ?? 0
+    if dead > 0 {
+      break
+    }
+    time.sleep(100)
+  }
+  assert_eq(dead, 1)
+  closed(s)
+}
+
+// A store that closes with a job in hand gives it back at once, its try
+// counted.
+fn test_a_store_that_closes_with_a_job() -> ! {
+  let s1 = queue_nats.on_nats_with(URL, "stops")?
+  let _ = queue.push(s1, queue.job("k", "half done"))?
+  let claim1 = s1.claim
+  assert_eq(claim1("default", 1)? [0].attempt, 1)
+  closed(s1)
+
+  let s2 = queue_nats.on_nats_with(URL, "stops")?
+  let got = claim_one(s2, "default")?
+  assert_eq(got.payload, "half done")
+  assert_eq(got.attempt, 2)
+  let finish2 = s2.finish
+  finish2(got, done())?
+  closed(s2)
+}
+
+// A delay: the job waits on the queue's waiting subject, and moves to the
+// ready one when its time comes. A time far ahead stays there.
+fn test_a_delay() -> ! {
+  let s = queue_nats.on_nats_with(URL, "delay")?
+  let started = time.now_ms()
+  let _ = queue.push(s, queue.job("k", "later").delay(1_500))?
+  let _ = queue.push(s, queue.job("k", "next week").at(time.now().add_days(7)))?
+  let claim = s.claim
+  assert_eq(claim("default", 1)?.len(), 0)
+  let j = claim_one(s, "default")?
+  assert(time.now_ms() - started >= 1_400, "it waited its delay")
+  assert_eq(j.payload, "later")
+  let finish = s.finish
+  finish(j, done())?
+  assert_eq((queue.counts(s)?)["default/ready"] ?? 0, 1)
+  assert_eq(queue.clear(s, "default", "ready")?, 1)
+  closed(s)
+}
+
+// Messages that aren't jobs (published by another program), ready or
+// waiting, go to the dead subject as they are.
+fn test_bodies_that_arent_jobs() -> ! {
+  let s = queue_nats.on_nats_with(URL, "odd")?
+  let claim = s.claim
+  assert_eq(claim("default", 1)?.len(), 0)
+
+  let c = nats.connect(URL)?
+  let js = nats.jetstream(c)
+  let _ = js.publish("odd.jobs.default", "not json")?
+  let _ = js.publish("odd.later.default", "not json either")?
+  assert_eq(claim("default", 5)?.len(), 0)
+  assert_eq((queue.counts(s)?)["default/dead"] ?? 0, 2)
+  c.close()
+  closed(s)
+}
+
+// Names JetStream can't take as a subject's part: refused before asking.
+fn test_names_jetstream_refuses() -> ! {
+  let s = queue_nats.on_nats_with(URL, "names")?
+  let pushed = match queue.push(s, queue.job("k", "").on_queue("orders.paid")) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert_eq(pushed, "Invalid")
+  let claim = s.claim
+  let claimed = match claim("a b", 1) {
+    ok(_) -> "claimed"
+    err(e) -> kind(e)
+  }
+  assert_eq(claimed, "Invalid")
+  let cleared = match queue.clear(s, "a*", "") {
+    ok(_) -> "cleared"
+    err(e) -> kind(e)
+  }
+  assert_eq(cleared, "Invalid")
+  var long = ""
+  for _ in 0..21 {
+    long = "{long}montreal--"
+  }
+  let too_long = match queue.push(s, queue.job("k", "").on_queue(long)) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert_eq(too_long, "Invalid")
+  closed(s)
+
+  let stream = match queue_nats.on_nats_with(URL, "jobs.shop") {
+    ok(_) -> "made"
+    err(e) -> kind(e)
+  }
+  assert_eq(stream, "Invalid")
+}
+
+// A stream of that name that JetStream can't use: its subjects are taken
+// by another stream.
+fn test_a_stream_jetstream_refuses() -> ! {
+  let c = nats.connect(URL)?
+  let js = nats.jetstream(c)
+  let _ = js.add_stream(nats.stream("taken_by_other", ["clash.jobs.*"]))?
+  let got = match queue_nats.on_nats_with(URL, "clash") {
+    ok(_) -> "made"
+    err(e) -> kind(e)
+  }
+  assert(got != "made", "JetStream refuses overlapping subjects: {got}")
+  js.delete_stream("taken_by_other")?
+  c.close()
+}
+
+fn test_a_server_that_is_down() {
+  let got = match queue_nats.on_nats("nats://127.0.0.1:1") {
+    ok(s) -> {
+      closed(s)
+      "connected"
+    }
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+}
+
+// The stream deleted under the store: calls say so.
+fn test_a_stream_that_goes_away() -> ! {
+  let s = queue_nats.on_nats_with(URL, "gone")?
+  let _ = queue.push(s, queue.job("k", ""))?
+  let c = nats.connect(URL)?
+  nats.jetstream(c).delete_stream("gone")?
+  let got = match queue.counts(s) {
+    ok(_) -> "counted"
+    err(e) -> kind(e)
+  }
+  assert(got != "counted", "counting fails: {got}")
+  c.close()
+  closed(s)
+}
+
+// A store that's closed answers everything with Unavailable.
+fn test_a_closed_store() -> ! {
+  let s = queue_nats.on_nats_with(URL, "closed")?
+  closed(s)
+  let claim = s.claim
+  let finish = s.finish
+  let touch = s.touch
+  let rescue = s.rescue
+  var said: List[String] = []
+  said.push(said_int(queue.push(s, queue.job("k", ""))))
+  said.push(said_jobs(claim("default", 1)))
+  said.push(said_unit(finish(queue.job("k", ""), done())))
+  said.push(said_unit(touch(1, "")))
+  said.push(said_int(rescue(0)))
+  said.push(said_int(queue.clear(s, "", "")))
+  said.push(said_counts(queue.counts(s)))
+  assert_eq(said.join(","), "Unavailable,Unavailable,Unavailable,Unavailable,Unavailable,Unavailable,Unavailable")
+  closed(s)
+}
+
+fn said_jobs(r: List[queue.Job]!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> kind(e)
+  }
+}
+
+fn said_unit(r: !) -> String {
+  match r {
+    ok -> "ok"
+    err(e) -> kind(e)
+  }
+}
+
+fn said_int(r: Int!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> kind(e)
+  }
+}
+
+fn said_counts(r: Map[String, Int]!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> kind(e)
+  }
+}

@@ -1,0 +1,707 @@
+/*
+  queue_nats: jobs for the BinX queue package, kept in NATS JetStream.
+
+    import queue
+    import queue_nats
+
+    let s = queue_nats.on_nats("nats://127.0.0.1:4222")?
+    queue.push(s, queue.job("send_receipt", "1043"))?
+
+  JetStream keeps messages on disk (replicated in a cluster), gives each to
+  one worker, and sends it again if that worker doesn't acknowledge it in
+  time. It keeps no table of jobs, so this store passes
+  `queue.check_broker`, and answers what JetStream can't do (looking a job
+  up, listing jobs) with Unavailable.
+
+  Everything lives in one work-queue stream (binx_jobs, or a name of
+  yours), on three subjects per queue: <stream>.jobs.<queue> for jobs ready
+  to run, <stream>.later.<queue> for jobs waiting for their time, and
+  <stream>.dead.<queue> for jobs that failed for good. A job's body is
+  JSON: the queue's fields, and its own id, which stays the same when the
+  job is tried again.
+*/
+
+import crypto
+import json
+import nats
+import queue
+import time
+
+// ================================================================ the store
+
+/*
+  The store on the NATS server at `url` (as the nats package reads it:
+  nats://host:port, tls://, a user and password, a token, an NKey or a
+  .creds file), in the stream binx_jobs, made if it isn't there. The
+  connection opens at once, so a server that's down fails here.
+*/
+fn on_nats(url: String) -> queue.Store! {
+  on_nats_with(url, "binx_jobs")
+}
+
+/*
+  The same, in a stream of your own: several apps on one server, or tests.
+  A stream's name has letters, digits, - and _.
+*/
+fn on_nats_with(url: String, stream: String) -> queue.Store! {
+  check_name("stream", stream)?
+  let conn = nats.connect(url)?
+  let js = nats.jetstream(conn)
+  made(js, stream) catch e {
+    conn.close()
+    return e
+  }
+
+  let box: Channel[Ask] = channel()
+  spawn broker(box, State(conn, js, stream, {}, {}, false))
+  spawn ticker(box)
+  let hub: Channel[Tell] = channel()
+  spawn wake_hub(hub)
+  nats_store(box, hub)
+}
+
+/*
+  The stream, made the first time: a work queue (a message is removed once
+  a worker acknowledges it), on disk, holding the store's three kinds of
+  subjects. Making it again with the same settings changes nothing.
+*/
+private fn made(js: nats.JetStream, stream: String) -> ! {
+  var cfg = nats.stream(stream, ["{stream}.jobs.*", "{stream}.later.*", "{stream}.dead.*"])
+  cfg.retention = "workqueue"
+  cfg.description = "BinX queue: jobs ready, waiting and dead"
+  let _ = js.add_stream(cfg)?
+}
+
+/*
+  How long JetStream waits for a worker's word before sending a job to
+  another: 30 seconds. The store tells it "still working" every 10 seconds
+  for each job its workers hold, so a job runs as long as its own time
+  limit; a program that stops without closing its store gives its jobs
+  back after these 30 seconds.
+*/
+let ACK_WAIT_MS = 30_000
+let HEARTBEAT_MS = 10_000
+
+// What a message's body carries: the queue's fields as JSON.
+type Body {
+  id: Int
+  kind: String
+  payload: String
+  queue: String
+  priority: Int
+  base: Int              // attempts before this message (JetStream counts the rest)
+  max_attempts: Int
+  timeout_ms: Int
+  unique_key: String?
+  trace: String
+  options: String
+  last_error: String
+  not_before: Int        // unix ms: when a delay is over
+}
+
+private fn body_of(j: queue.Job, base: Int, error: String) -> Body {
+  Body(j.id, j.kind, j.payload, j.queue, j.priority, base, j.max_attempts, j.timeout_ms,
+    j.unique_key, j.trace, queue.options_of(j), error, 0)
+}
+
+// The job a body is, at its `attempt`.
+private fn job_of(b: Body, attempt: Int) -> queue.Job {
+  let j = queue.Job(b.id, b.kind, b.payload, b.queue, b.priority, attempt, b.max_attempts,
+    b.timeout_ms, 0, 0, b.unique_key, b.trace, 0, false, [], 0, 0, 0, false, {})
+  queue.with_options(j, b.options)
+}
+
+/*
+  The store's side: each call is a message to the broker process, which
+  owns the connection and the jobs workers hold (a message is acknowledged
+  through what it came with, so one process keeping them all means a
+  finish from any worker reaches it).
+*/
+private fn nats_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store {
+  queue.Store(
+    "nats",
+  // push
+    fn(jobs: List[queue.Job]) -> List[Int]! {
+    let reply: Channel[List[Int]!] = channel()
+    box.send(Push(jobs, reply))
+    let ids = reply.receive() ?? []
+    for j in jobs {
+      hub.send(Pushed(j.queue))
+    }
+    ids
+  },
+  // claim
+    fn(name: String, n: Int) -> List[queue.Job]! {
+    let reply: Channel[List[queue.Job]!] = channel()
+    box.send(Claim(name, n, reply))
+    reply.receive() ?? []
+  },
+  // finish
+    fn(j: queue.Job, f: queue.Finish) -> ! {
+    let reply: Channel[Int!] = channel()
+    box.send(Finish(j, f, reply))
+    let _ = reply.receive() ?? 0
+  },
+  // touch: JetStream keeps no progress, but the job's time starts again,
+  // as a worker still at it.
+    fn(id: Int, _progress: String) -> ! {
+    let reply: Channel[Int!] = channel()
+    box.send(Touch(id, reply))
+    let _ = reply.receive() ?? 0
+  },
+  // find
+    fn(_id: Int) -> queue.Stored?! {
+    Unavailable("queue_nats: JetStream can't look a job up by the queue's id; queue.counts gives how many wait")
+  },
+  // list
+    fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
+    Unavailable("queue_nats: JetStream can't list jobs; queue.counts gives how many wait")
+  },
+  // change
+    fn(_id: Int, _what: String) -> Bool! {
+    Unavailable("queue_nats: JetStream can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait on the subject <stream>.dead.<queue>")
+  },
+  // clear: empties a queue's ready and waiting jobs ("ready"), its dead
+  // ones ("dead"), or both ("")
+    fn(name: String, state: String) -> Int! {
+    let reply: Channel[Int!] = channel()
+    box.send(Clear(name, state, reply))
+    reply.receive() ?? 0
+  },
+  // counts: from the stream's subjects and each queue's consumer, for
+  // every program using the stream
+    fn() -> Map[String, Int]! {
+    let reply: Channel[Map[String, Int]!] = channel()
+    box.send(Counts(reply))
+    reply.receive() ?? {}
+  },
+  /*
+      rescue: a job held past its time limit (and `grace` more) is given
+      back, its try counted: the worker holding it stopped, or is stuck.
+    */
+    fn(grace: Int) -> Int! {
+    let reply: Channel[Int!] = channel()
+    box.send(Rescue(grace, reply))
+    reply.receive() ?? 0
+  },
+  // prune: finished jobs aren't kept
+    fn(_ms: Int) -> Int! { 0 },
+  // wake: this program's workers, told by its pushes; workers in other
+  // programs look on their timer
+    fn(names: List[String]) -> queue.Wake?! {
+    let ch: Channel[String] = channel()
+    let id = crypto.random_bytes(6).hex()
+    hub.send(Watch(id, names, ch))
+    queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
+  },
+    none,
+  // close: the jobs held go back at once (their tries counted), then the
+  // connection closes
+    fn() {
+    let reply: Channel[Int!] = channel()
+    box.send(Stop(reply))
+    let _ = reply.receive()
+    hub.send(Quit)
+  },
+  )
+}
+
+// A job's id: random, positive, and safe as a JSON number everywhere.
+private fn new_id() -> Int {
+  let b = crypto.random_bytes(6)
+  var n = 0
+  for i in 0..6 {
+    n = n * 256 + b.byte(i)
+  }
+  n + 1
+}
+
+/*
+  Names JetStream takes as subject parts and consumer names: letters,
+  digits, - and _, up to 200.
+*/
+private fn check_name(what: String, name: String) -> ! {
+  if name.len() < 1 or name.len() > 200 {
+    return Invalid("queue_nats: a {what}'s name has 1 to 200 characters, got {name.len()}")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    let fine = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 95
+    if not fine {
+      return Invalid("queue_nats: a {what}'s name has letters, digits, - and _ only, got {json.encode(name)}")
+    }
+  }
+}
+
+// ================================================================ the broker process
+
+enum Ask {
+  Push(jobs: List[queue.Job], reply: Channel[List[Int]!])
+  Claim(name: String, n: Int, reply: Channel[List[queue.Job]!])
+  Finish(job: queue.Job, f: queue.Finish, reply: Channel[Int!])
+  Touch(id: Int, reply: Channel[Int!])
+  Rescue(grace: Int, reply: Channel[Int!])
+  Clear(name: String, state: String, reply: Channel[Int!])
+  Counts(reply: Channel[Map[String, Int]!])
+  // From the ticker: tell JetStream the held jobs are still being worked
+  // on. The answer says whether to keep ticking.
+  Tick(reply: Channel[Bool])
+  Stop(reply: Channel[Int!])
+}
+
+// A job a worker holds: its message, and when its time is up (the
+// monotonic clock's milliseconds).
+type Held {
+  m: nats.Msg
+  timeout_ms: Int
+  until_ms: Int
+}
+
+// What the broker process keeps between asks.
+type State {
+  conn: nats.Conn
+  js: nats.JetStream
+  stream: String
+
+  // The queues whose consumers this store has made.
+  queues: Map[String, Bool]
+
+  held: Map[Int, Held]
+
+  // Closed by the store's close: every later ask is answered Unavailable.
+  stopped: Bool
+}
+
+private fn broker(box: Channel[Ask], start: State) {
+  var st = start
+  for a in box {
+    // Closed: callers still asking are told, not left waiting.
+    if st.stopped {
+      refuse(a, closed_error())
+      continue
+    }
+    match serve(st, a) {
+      ok(next) -> st = next
+      err(e) -> refuse(a, e)
+    }
+  }
+}
+
+// Every HEARTBEAT_MS, until the store is closed.
+private fn ticker(box: Channel[Ask]) {
+  while true {
+    time.sleep(HEARTBEAT_MS)
+    let reply: Channel[Bool] = channel()
+    box.send(Tick(reply))
+    if not (reply.receive() ?? false) {
+      return
+    }
+  }
+}
+
+// The failure a closed store answers with, as a value to send.
+private fn closed_error() -> Error {
+  var out: Error? = none
+  store_closed() catch e { out = e }
+  out ?? panic("queue_nats: no failure")
+}
+
+private fn store_closed() -> ! {
+  Unavailable("queue_nats: the store is closed")
+}
+
+// Answers an ask with a failure.
+private fn refuse(a: Ask, e: Error) {
+  match a {
+    Push(_, reply) -> reply.send(e)
+    Claim(_, _, reply) -> reply.send(e)
+    Finish(_, _, reply) -> reply.send(e)
+    Touch(_, reply) -> reply.send(e)
+    Rescue(_, reply) -> reply.send(e)
+    Clear(_, _, reply) -> reply.send(e)
+    Counts(reply) -> reply.send(e)
+    Tick(reply) -> reply.send(false)
+    Stop(reply) -> reply.send(e)
+  }
+}
+
+// Does what's asked, and answers it; a failure is given back instead.
+private fn serve(st: State, a: Ask) -> State! {
+  match a {
+    Push(jobs, reply) -> {
+      let ids = push(st, jobs)?
+      reply.send(ids)
+      return st
+    }
+    Claim(name, n, reply) -> {
+      let done = claim(st, name, n)?
+      reply.send(done.jobs)
+      return done.st
+    }
+    Finish(j, f, reply) -> {
+      let next = finish(st, j, f)?
+      reply.send(0)
+      return next
+    }
+    Touch(id, reply) -> {
+      var next = st
+      match st.held[id] {
+        some(h) -> {
+          var again = h
+          again.until_ms = time.now_ms() + h.timeout_ms
+          next.held[id] = again
+          h.m.in_progress()?
+        }
+        none -> {}
+      }
+      reply.send(0)
+      return next
+    }
+    Rescue(grace, reply) -> {
+      let done = rescue(st, grace)?
+      reply.send(done.n)
+      return done.st
+    }
+    Clear(name, state, reply) -> {
+      reply.send(clear(st, name, state)?)
+      return st
+    }
+    Counts(reply) -> {
+      reply.send(counts(st)?)
+      return st
+    }
+    Tick(reply) -> {
+      // A job whose message is gone (purged) just isn't told about.
+      for id in st.held.keys() {
+        let h = st.held[id] ?? panic("held")
+        h.m.in_progress() catch ignored {}
+      }
+      reply.send(true)
+      return st
+    }
+    Stop(reply) -> {
+      for id in st.held.keys() {
+        let h = st.held[id] ?? panic("held")
+        h.m.nak() catch ignored {}
+      }
+      st.conn.close()
+      var next = st
+      next.held = {}
+      next.stopped = true
+      reply.send(0)
+      return next
+    }
+  }
+}
+
+// ---------------------------------------------------------------- subjects and consumers
+
+private fn subject(st: State, kind: String, name: String) -> String {
+  "{st.stream}.{kind}.{name}"
+}
+
+/*
+  A queue's two consumers, made once: `jobs_<queue>` hands out ready jobs
+  (one at a time each, acknowledged by the worker; no limit on deliveries,
+  as the store counts tries itself), `later_<queue>` the waiting ones, to
+  move them when their time comes.
+*/
+private fn declared(st: State, name: String) -> State! {
+  if st.queues[name] ?? false {
+    return st
+  }
+  check_name("queue", name)?
+  for kind in ["jobs", "later"] {
+    var c = nats.consumer("{kind}_{name}")
+    c.filter_subjects = [subject(st, kind, name)]
+    c.ack_wait_ms = ACK_WAIT_MS
+    c.max_deliver = -1
+    c.max_ack_pending = -1
+    let _ = st.js.add_consumer(st.stream, c)?
+  }
+  var next = st
+  next.queues[name] = true
+  next
+}
+
+/*
+  Publishes a body, `wait_ms` from now: to the queue's ready subject, or
+  its waiting one. JetStream answers once it has it.
+*/
+private fn send(st: State, b: Body, wait_ms: Int) -> ! {
+  var body = b
+  var kind = "jobs"
+  if wait_ms > 0 {
+    body.not_before = time.now().unix_ms() + wait_ms
+    kind = "later"
+  } else {
+    body.not_before = 0
+  }
+  let _ = st.js.publish(subject(st, kind, b.queue), json.encode(body))?
+}
+
+private fn push(st: State, jobs: List[queue.Job]) -> List[Int]! {
+  var ids: List[Int] = []
+  for j in jobs {
+    check_name("queue", j.queue)?
+    var out = j
+    out.id = new_id()
+    let wait = if j.at_ms > 0 { j.at_ms - time.now().unix_ms() } else { j.delay_ms }
+    send(st, body_of(out, 0, ""), wait)?
+    ids.push(out.id)
+  }
+  ids
+}
+
+// ---------------------------------------------------------------- claiming
+
+type Claimed {
+  st: State
+  jobs: List[queue.Job]
+}
+
+/*
+  Takes up to `n` jobs that are ready now. First the waiting jobs whose
+  time has come move to the ready subject (the others are told to come
+  back when it does). A job's attempt is the attempts its body carries
+  plus the times JetStream has sent this message (so a job sent again
+  after its worker stopped counts that try). One past its tries that way
+  goes to the dead subject; a body that isn't a job too, as it is.
+*/
+private fn claim(st: State, name: String, n: Int) -> Claimed! {
+  let next = declared(st, name)?
+  move_due(next, name)?
+
+  var held = next.held
+  var out: List[queue.Job] = []
+  while out.len() < n {
+    let got = next.js.fetch_no_wait(next.stream, "jobs_{name}", n - out.len())?
+    if got.len() == 0 {
+      break
+    }
+    for m in got {
+      let parsed: Body? = json.decode(m.text())
+      match parsed {
+        none -> {
+          let _ = next.js.publish(subject(next, "dead", name), m.text())?
+          m.ack()?
+        }
+        some(b) -> {
+          let attempt = b.base + m.metadata()?.delivered
+          if attempt > b.max_attempts {
+            var gone = b
+            gone.base = attempt - 1
+            gone.last_error = "its worker stopped while running it"
+            let _ = next.js.publish(subject(next, "dead", name), json.encode(gone))?
+            m.ack()?
+          } else {
+            let j = job_of(b, attempt)
+            held[j.id] = Held(m, j.timeout_ms, time.now_ms() + j.timeout_ms)
+            out.push(j)
+          }
+        }
+      }
+    }
+  }
+  var done = next
+  done.held = held
+  Claimed(done, out)
+}
+
+// Moves the waiting jobs whose time has come to the ready subject.
+private fn move_due(st: State, name: String) -> ! {
+  while true {
+    let got = st.js.fetch_no_wait(st.stream, "later_{name}", 100)?
+    if got.len() == 0 {
+      return
+    }
+    let now = time.now().unix_ms()
+    for m in got {
+      let parsed: Body? = json.decode(m.text())
+      match parsed {
+        // Not a job: to the dead subject, as it is.
+        none -> {
+          let _ = st.js.publish(subject(st, "dead", name), m.text())?
+          m.ack()?
+        }
+        some(b) -> {
+          if b.not_before > now {
+            m.nak_after(b.not_before - now)?
+          } else {
+            send(st, b, 0)?
+            m.ack()?
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- finishing
+
+/*
+  A job finished: done (its message acknowledged), to try again (published
+  anew with its count, errors and delay, then acknowledged) or dead
+  (published on the dead subject). A job no longer held (given back by
+  `rescue`) is left as it is: another worker has it.
+*/
+private fn finish(st: State, j: queue.Job, f: queue.Finish) -> State! {
+  let h = match st.held[j.id] {
+    some(v) -> v
+    none -> return st
+  }
+  if f.state == "ready" {
+    var again = j
+    again.exceptions = f.errors
+    let base = if f.counted { j.attempt } else { j.attempt - 1 }
+    send(st, body_of(again, base, f.error), f.retry_in_ms)?
+  } else if f.state == "dead" {
+    var dead = j
+    dead.exceptions = f.errors
+    let _ = st.js.publish(subject(st, "dead", j.queue), json.encode(body_of(dead, j.attempt, f.error)))?
+  }
+  h.m.ack_sync()?
+  var next = st
+  let _ = next.held.remove(j.id)
+  next
+}
+
+type Done {
+  st: State
+  n: Int
+}
+
+// Gives back the jobs held past their time (and `grace` more): JetStream
+// sends them again at once, their try counted.
+private fn rescue(st: State, grace: Int) -> Done! {
+  var next = st
+  var n = 0
+  let now = time.now_ms()
+  for id in st.held.keys() {
+    let h = st.held[id] ?? panic("held")
+    if now > h.until_ms + grace {
+      h.m.nak()?
+      let _ = next.held.remove(id)
+      n += 1
+    }
+  }
+  Done(next, n)
+}
+
+// ---------------------------------------------------------------- counting and clearing
+
+/*
+  The queues on the stream: from its subjects, whichever program pushed to
+  them.
+*/
+private fn queues_on(st: State) -> Map[String, Map[String, Int]]! {
+  var out: Map[String, Map[String, Int]] = {}
+  let subjects = st.js.stream_subjects(st.stream, "{st.stream}.>")?
+  for s in subjects.keys() {
+    let parts = s.slice(st.stream.len() + 1, s.len()).split(".")
+    var per = out[parts[1]] ?? {}
+    per[parts[0]] = subjects[s] ?? 0
+    out[parts[1]] = per
+  }
+  out
+}
+
+// Purges a queue's ready and waiting jobs, its dead ones, or both: the
+// queue named, or every queue on the stream.
+private fn clear(st: State, name: String, state: String) -> Int! {
+  var names: List[String] = []
+  if name != "" {
+    check_name("queue", name)?
+    names.push(name)
+  } else {
+    names = queues_on(st)?.keys()
+  }
+  var n = 0
+  for q in names {
+    if state == "" or state == "ready" {
+      n += st.js.purge(st.stream, subject(st, "jobs", q), 0, 0)?
+      n += st.js.purge(st.stream, subject(st, "later", q), 0, 0)?
+    }
+    if state == "" or state == "dead" {
+      n += st.js.purge(st.stream, subject(st, "dead", q), 0, 0)?
+    }
+  }
+  n
+}
+
+/*
+  Each queue on the stream: ready (and waiting), held by workers (its
+  consumer's unacknowledged messages, in every program), and dead.
+*/
+private fn counts(st: State) -> Map[String, Int]! {
+  var out: Map[String, Int] = {}
+  let qs = queues_on(st)?
+  for q in qs.keys() {
+    let per = qs[q] ?? {}
+    // The queue's consumer (made here if only other programs pushed).
+    let known = declared(st, q)?
+    let running = known.js.consumer_info(st.stream, "jobs_{q}")?.ack_pending
+    out = add_count(out, "{q}/ready", (per["jobs"] ?? 0) - running + (per["later"] ?? 0))
+    out = add_count(out, "{q}/running", running)
+    out = add_count(out, "{q}/dead", per["dead"] ?? 0)
+  }
+  out
+}
+
+// `counts` with `n` more under `key` (left out while 0).
+private fn add_count(counts: Map[String, Int], key: String, n: Int) -> Map[String, Int] {
+  var out = counts
+  if n > 0 {
+    out[key] = (out[key] ?? 0) + n
+  }
+  out
+}
+
+// ================================================================ waking workers in this program
+
+enum Tell {
+  Watch(id: String, names: List[String], ch: Channel[String])
+  Unwatch(id: String)
+  Pushed(queue: String)
+  Quit
+}
+
+type Watcher {
+  id: String
+  names: List[String]
+  ch: Channel[String]
+}
+
+// The workers waiting on a store, told of each job pushed to their queues.
+private fn wake_hub(box: Channel[Tell]) {
+  var watching: List[Watcher] = []
+  for a in box {
+    match a {
+      Watch(id, names, ch) -> watching.push(Watcher(id, names, ch))
+      Unwatch(id) -> {
+        var kept: List[Watcher] = []
+        for w in watching {
+          if w.id == id {
+            w.ch.close()
+          } else {
+            kept.push(w)
+          }
+        }
+        watching = kept
+      }
+      Pushed(q) -> {
+        for w in watching {
+          if queue.listed(w.names, q) {
+            w.ch.send(q)
+          }
+        }
+      }
+      Quit -> {
+        for w in watching {
+          w.ch.close()
+        }
+        return
+      }
+    }
+  }
+}

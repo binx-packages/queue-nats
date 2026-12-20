@@ -1,0 +1,20 @@
+{
+  "comment": "Written by binx: the exact version of every package. Commit it.",
+  "packages": {
+    "github.com/binx-packages/nats": {
+      "version": "main",
+      "commit": "414320095af31ebcb592510a8e769e3d65db9e45",
+      "sha256": "cd9b1d56d6bb717936c55d4aee44da4b694c2898f1e639ffd8f1a91d4127f4ed"
+    },
+    "github.com/binx-packages/postgres": {
+      "version": "main",
+      "commit": "c8194025c02d114ffd4be1ad1c880419177f3fea",
+      "sha256": "241fc7d84c18a3b04e4f4cba5f180f246e300ed436a21ed23a90ac326c2df822"
+    },
+    "github.com/binx-packages/queue": {
+      "version": "main",
+      "commit": "804128d08ed90738597e809289a44f441b5b92c5",
+      "sha256": "9469438ffadc1954a3c5a64d40aae9eaddd486a9fb68d61d16968630f310cb6d"
+    }
+  }
+}
