@@ -57,7 +57,7 @@ JetStream keeps messages, not a table of jobs: it can't look one up by the queue
 
 **Not kept:** priorities (a consumer hands out messages in the order they were stored) and progress messages.
 
-**Needs a coordinator** (`queue.with_coord`, for example on Redis or PostgreSQL): unique jobs, rate limits, batches and running on one server only. (NATS's key-value store could hold them; a coordinator on it is planned.)
+**Needs a coordinator** (`store.with_coord(...)`, borrowing a Redis or PostgreSQL store's `coord`): unique jobs, rate limits, batches and running on one server only. (NATS's key-value store could hold them; a coordinator on it is planned.)
 
 **Answers Unavailable:** `queue.find`, `queue.list`, and retrying, cancelling or deleting one job by id (`queue.retry`, `queue.cancel`, `queue.delete`). Dead jobs wait on the subject `<stream>.dead.<queue>`, where `queue.counts` counts them, `queue.clear(s, name, "dead")` empties it, and the `nats` CLI can read them.
 
