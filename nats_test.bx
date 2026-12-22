@@ -199,7 +199,7 @@ fn test_a_long_job_and_the_heartbeat() -> ! {
   let claim_other = other.claim
   let touch = s.touch
   let finish = s.finish
-  let j = claim("default", 1)? [0]
+  let j = claim("default", 1)?[0]
   time.sleep(11_000)
   touch(j.id, "still at it")?
   touch(123, "not held")?
@@ -240,7 +240,7 @@ fn test_a_store_that_closes_with_a_job() -> ! {
   let s1 = queue_nats.on_nats_with(URL, "stops")?
   let _ = queue.push(s1, queue.job("k", "half done"))?
   let claim1 = s1.claim
-  assert_eq(claim1("default", 1)? [0].attempt, 1)
+  assert_eq(claim1("default", 1)?[0].attempt, 1)
   closed(s1)
 
   let s2 = queue_nats.on_nats_with(URL, "stops")?
