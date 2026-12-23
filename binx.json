@@ -4,5 +4,18 @@
   "dependencies": {
     "nats": "github.com/binx-packages/nats@main",
     "queue": "github.com/binx-packages/queue@main"
+  },
+  "permissions": {
+    "nats": [
+      "network",
+      "files"
+    ],
+    "postgres": [
+      "network"
+    ],
+    "queue": [
+      "network",
+      "files"
+    ]
   }
 }
