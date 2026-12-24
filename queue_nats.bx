@@ -120,89 +120,89 @@ private fn job_of(b: Body, attempt: Int) -> queue.Job {
 private fn nats_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store {
   queue.Store(
     "nats",
-  // push
+    // push
     fn(jobs: List[queue.Job]) -> List[Int]! {
-    let reply: Channel[List[Int]!] = channel()
-    box.send(Push(jobs, reply))
-    let ids = reply.receive() ?? []
-    for j in jobs {
-      hub.send(Pushed(j.queue))
-    }
-    ids
-  },
-  // claim
+      let reply: Channel[List[Int]!] = channel()
+      box.send(Push(jobs, reply))
+      let ids = reply.receive() ?? []
+      for j in jobs {
+        hub.send(Pushed(j.queue))
+      }
+      ids
+    },
+    // claim
     fn(name: String, n: Int) -> List[queue.Job]! {
-    let reply: Channel[List[queue.Job]!] = channel()
-    box.send(Claim(name, n, reply))
-    reply.receive() ?? []
-  },
-  // finish
+      let reply: Channel[List[queue.Job]!] = channel()
+      box.send(Claim(name, n, reply))
+      reply.receive() ?? []
+    },
+    // finish
     fn(j: queue.Job, f: queue.Finish) -> ! {
-    let reply: Channel[Int!] = channel()
-    box.send(Finish(j, f, reply))
-    let _ = reply.receive() ?? 0
-  },
-  // touch: JetStream keeps no progress, but the job's time starts again,
-  // as a worker still at it.
+      let reply: Channel[Int!] = channel()
+      box.send(Finish(j, f, reply))
+      let _ = reply.receive() ?? 0
+    },
+    // touch: JetStream keeps no progress, but the job's time starts again,
+    // as a worker still at it.
     fn(id: Int, _progress: String) -> ! {
-    let reply: Channel[Int!] = channel()
-    box.send(Touch(id, reply))
-    let _ = reply.receive() ?? 0
-  },
-  // find
+      let reply: Channel[Int!] = channel()
+      box.send(Touch(id, reply))
+      let _ = reply.receive() ?? 0
+    },
+    // find
     fn(_id: Int) -> queue.Stored?! {
-    Unavailable("queue_nats: JetStream can't look a job up by the queue's id; queue.counts gives how many wait")
-  },
-  // list
+      Unavailable("queue_nats: JetStream can't look a job up by the queue's id; queue.counts gives how many wait")
+    },
+    // list
     fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
-    Unavailable("queue_nats: JetStream can't list jobs; queue.counts gives how many wait")
-  },
-  // change
+      Unavailable("queue_nats: JetStream can't list jobs; queue.counts gives how many wait")
+    },
+    // change
     fn(_id: Int, _what: String) -> Bool! {
-    Unavailable("queue_nats: JetStream can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait on the subject <stream>.dead.<queue>")
-  },
-  // clear: empties a queue's ready and waiting jobs ("ready"), its dead
-  // ones ("dead"), or both ("")
+      Unavailable("queue_nats: JetStream can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait on the subject <stream>.dead.<queue>")
+    },
+    // clear: empties a queue's ready and waiting jobs ("ready"), its dead
+    // ones ("dead"), or both ("")
     fn(name: String, state: String) -> Int! {
-    let reply: Channel[Int!] = channel()
-    box.send(Clear(name, state, reply))
-    reply.receive() ?? 0
-  },
-  // counts: from the stream's subjects and each queue's consumer, for
-  // every program using the stream
+      let reply: Channel[Int!] = channel()
+      box.send(Clear(name, state, reply))
+      reply.receive() ?? 0
+    },
+    // counts: from the stream's subjects and each queue's consumer, for
+    // every program using the stream
     fn() -> Map[String, Int]! {
-    let reply: Channel[Map[String, Int]!] = channel()
-    box.send(Counts(reply))
-    reply.receive() ?? {}
-  },
-  /*
+      let reply: Channel[Map[String, Int]!] = channel()
+      box.send(Counts(reply))
+      reply.receive() ?? {}
+    },
+    /*
       rescue: a job held past its time limit (and `grace` more) is given
       back, its try counted: the worker holding it stopped, or is stuck.
     */
     fn(grace: Int) -> Int! {
-    let reply: Channel[Int!] = channel()
-    box.send(Rescue(grace, reply))
-    reply.receive() ?? 0
-  },
-  // prune: finished jobs aren't kept
+      let reply: Channel[Int!] = channel()
+      box.send(Rescue(grace, reply))
+      reply.receive() ?? 0
+    },
+    // prune: finished jobs aren't kept
     fn(_ms: Int) -> Int! { 0 },
-  // wake: this program's workers, told by its pushes; workers in other
-  // programs look on their timer
+    // wake: this program's workers, told by its pushes; workers in other
+    // programs look on their timer
     fn(names: List[String]) -> queue.Wake?! {
-    let ch: Channel[String] = channel()
-    let id = crypto.random_bytes(6).hex()
-    hub.send(Watch(id, names, ch))
-    queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
-  },
+      let ch: Channel[String] = channel()
+      let id = crypto.random_bytes(6).hex()
+      hub.send(Watch(id, names, ch))
+      queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
+    },
     none,
-  // close: the jobs held go back at once (their tries counted), then the
-  // connection closes
+    // close: the jobs held go back at once (their tries counted), then the
+    // connection closes
     fn() {
-    let reply: Channel[Int!] = channel()
-    box.send(Stop(reply))
-    let _ = reply.receive()
-    hub.send(Quit)
-  },
+      let reply: Channel[Int!] = channel()
+      box.send(Stop(reply))
+      let _ = reply.receive()
+      hub.send(Quit)
+    },
   )
 }
 
