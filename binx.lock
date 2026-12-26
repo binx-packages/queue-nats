@@ -13,8 +13,8 @@
     },
     "github.com/binx-packages/queue": {
       "version": "main",
-      "commit": "33acfb76d2c423cfb805b102824acd59ee5708a9",
-      "sha256": "d5ac7d48080a722b02e8ad606964eaf426bccf41e954197115d716f425a4acfd"
+      "commit": "6f893a5dc3ee92db94c0c5c69490c8d2cc4a55a0",
+      "sha256": "65c706aa2fa1e13ec89d548845cee7e86bdb513fdd3d13dff2c9095e1826f547"
     }
   }
 }
