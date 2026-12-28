@@ -1,10 +1,15 @@
 {
   "comment": "Written by binx: the exact version of every package. Commit it.",
   "packages": {
+    "github.com/binx-packages/cron": {
+      "version": "v0.1.0",
+      "commit": "cb76499f5bcf7cc6ba0d4aa896fce04c60c3256d",
+      "sha256": "4b56fa4a99d982223bb5bdf7757f5c61f03c57220b397f76c6703cf993103eb1"
+    },
     "github.com/binx-packages/nats": {
-      "version": "v0.2.0",
-      "commit": "a582a4e3fb0d158685de98b19993f72119b578f8",
-      "sha256": "8c4f1d889c672cc85acb6c3dd29d2fc641319968e101a65982d1b56b7b342caf"
+      "version": "v0.3.1",
+      "commit": "7a835c2c919c7fdefa053faceafbb9e1efa987fe",
+      "sha256": "ed13b8a880440a5589c785ba7050a1f237221a51bd82d584a9587f05c7934a16"
     },
     "github.com/binx-packages/postgres": {
       "version": "v0.2.0",
@@ -12,9 +17,9 @@
       "sha256": "823175bbd530fccc82450a92695fbb8c60919a93e30f25d7d17dc6b5a62a27e7"
     },
     "github.com/binx-packages/queue": {
-      "version": "v0.2.0",
-      "commit": "588ef2511ba2b59c33fc2e461a8bb38a13bc913d",
-      "sha256": "5bee40939adca6c993d1ddcfa242c5716135d4766f33d8aff74559b4620c7b8d"
+      "version": "v0.3.0",
+      "commit": "e61ed76339919f3bc7052984d5a126317bd3a78d",
+      "sha256": "69bbd9998c92372031b175f1ccb8e3fa4638fd66a4087d520a3befba0e97a321"
     }
   }
 }
