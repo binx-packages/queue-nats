@@ -2,8 +2,8 @@
   "name": "queue_nats",
   "license": "Apache-2.0",
   "dependencies": {
-    "nats": "github.com/binx-packages/nats@0.1.0",
-    "queue": "github.com/binx-packages/queue@0.1.0"
+    "nats": "github.com/binx-packages/nats@0.2.0",
+    "queue": "github.com/binx-packages/queue@0.2.0"
   },
   "permissions": {
     "nats": [

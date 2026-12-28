@@ -153,11 +153,11 @@ fn test_counts_and_clear() -> ! {
   assert_eq(c["emails/dead"] ?? 0, 1)
   assert_eq(c["sms/ready"] ?? 0, 1)
 
-  assert_eq(queue.clear(s, "emails", "dead")?, 1)
-  assert_eq(queue.clear(s, "sms", "ready")?, 1)
-  assert_eq(queue.clear(s, "", "done")?, 0)
+  assert_eq(queue.clear(s, "emails", queue.Dead)?, 1)
+  assert_eq(queue.clear(s, "sms", queue.Ready)?, 1)
+  assert_eq(queue.clear(s, "", queue.Done)?, 0)
   finish(running[0], done())?
-  assert_eq(queue.clear(s, "", "")?, 1)
+  assert_eq(queue.clear(s, "", none)?, 1)
   assert_eq(queue.counts(s)?.len(), 0)
   closed(s)
 }
@@ -171,7 +171,7 @@ fn test_what_jetstream_cant_do() -> ! {
     err(e) -> kind(e)
   }
   assert_eq(found, "Unavailable")
-  let listed = match queue.list(s, "ready", "", 10) {
+  let listed = match queue.list(s, queue.Ready, "", 10) {
     ok(_) -> "listed"
     err(e) -> kind(e)
   }
@@ -267,7 +267,7 @@ fn test_a_delay() -> ! {
   let finish = s.finish
   finish(j, done())?
   assert_eq((queue.counts(s)?)["default/ready"] ?? 0, 1)
-  assert_eq(queue.clear(s, "default", "ready")?, 1)
+  assert_eq(queue.clear(s, "default", queue.Ready)?, 1)
   closed(s)
 }
 
@@ -302,7 +302,7 @@ fn test_names_jetstream_refuses() -> ! {
     err(e) -> kind(e)
   }
   assert_eq(claimed, "Invalid")
-  let cleared = match queue.clear(s, "a*", "") {
+  let cleared = match queue.clear(s, "a*", none) {
     ok(_) -> "cleared"
     err(e) -> kind(e)
   }
@@ -380,7 +380,7 @@ fn test_a_closed_store() -> ! {
   said.push(said_unit(finish(queue.job("k", ""), done())))
   said.push(said_unit(touch(1, "")))
   said.push(said_int(rescue(0)))
-  said.push(said_int(queue.clear(s, "", "")))
+  said.push(said_int(queue.clear(s, "", none)))
   said.push(said_counts(queue.counts(s)))
   assert_eq(said.join(","), "Unavailable,Unavailable,Unavailable,Unavailable,Unavailable,Unavailable,Unavailable")
   closed(s)

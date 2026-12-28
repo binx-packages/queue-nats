@@ -154,16 +154,16 @@ private fn nats_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store {
       Unavailable("queue_nats: JetStream can't look a job up by the queue's id; queue.counts gives how many wait")
     },
     // list
-    fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
+    fn(_state: queue.State?, _name: String, _n: Int) -> List[queue.Stored]! {
       Unavailable("queue_nats: JetStream can't list jobs; queue.counts gives how many wait")
     },
     // change
-    fn(_id: Int, _what: String) -> Bool! {
+    fn(_id: Int, _what: queue.Change) -> Bool! {
       Unavailable("queue_nats: JetStream can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait on the subject <stream>.dead.<queue>")
     },
     // clear: empties a queue's ready and waiting jobs ("ready"), its dead
     // ones ("dead"), or both ("")
-    fn(name: String, state: String) -> Int! {
+    fn(name: String, state: queue.State?) -> Int! {
       let reply: Channel[Int!] = channel()
       box.send(Clear(name, state, reply))
       reply.receive() ?? 0
@@ -241,7 +241,7 @@ enum Ask {
   Finish(job: queue.Job, f: queue.Finish, reply: Channel[Int!])
   Touch(id: Int, reply: Channel[Int!])
   Rescue(grace: Int, reply: Channel[Int!])
-  Clear(name: String, state: String, reply: Channel[Int!])
+  Clear(name: String, state: queue.State?, reply: Channel[Int!])
   Counts(reply: Channel[Map[String, Int]!])
   // From the ticker: tell JetStream the held jobs are still being worked
   // on. The answer says whether to keep ticking.
@@ -550,12 +550,12 @@ private fn finish(st: State, j: queue.Job, f: queue.Finish) -> State! {
     some(v) -> v
     none -> return st
   }
-  if f.state == "ready" {
+  if f.state == queue.Ready {
     var again = j
     again.exceptions = f.errors
     let base = if f.counted { j.attempt } else { j.attempt - 1 }
     send(st, body_of(again, base, f.error), f.retry_in_ms)?
-  } else if f.state == "dead" {
+  } else if f.state == queue.Dead {
     var dead = j
     dead.exceptions = f.errors
     let _ = st.js.publish(subject(st, "dead", j.queue), json.encode(body_of(dead, j.attempt, f.error)))?
@@ -608,7 +608,7 @@ private fn queues_on(st: State) -> Map[String, Map[String, Int]]! {
 
 // Purges a queue's ready and waiting jobs, its dead ones, or both: the
 // queue named, or every queue on the stream.
-private fn clear(st: State, name: String, state: String) -> Int! {
+private fn clear(st: State, name: String, state: queue.State?) -> Int! {
   var names: List[String] = []
   if name != "" {
     check_name("queue", name)?
@@ -618,11 +618,11 @@ private fn clear(st: State, name: String, state: String) -> Int! {
   }
   var n = 0
   for q in names {
-    if state == "" or state == "ready" {
+    if wanted(state, queue.Ready) {
       n += st.js.purge(st.stream, subject(st, "jobs", q), 0, 0)?
       n += st.js.purge(st.stream, subject(st, "later", q), 0, 0)?
     }
-    if state == "" or state == "dead" {
+    if wanted(state, queue.Dead) {
       n += st.js.purge(st.stream, subject(st, "dead", q), 0, 0)?
     }
   }
@@ -703,5 +703,13 @@ private fn wake_hub(box: Channel[Tell]) {
         return
       }
     }
+  }
+}
+
+// Is it one of the jobs asked for: those in `state`, or any (`none`)?
+private fn wanted(state: queue.State?, one: queue.State) -> Bool {
+  match state {
+    some(s) -> s == one
+    none -> true
   }
 }
