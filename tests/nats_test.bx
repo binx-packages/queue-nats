@@ -282,8 +282,17 @@ fn test_bodies_that_arent_jobs() -> ! {
   let js = nats.jetstream(c)
   let _ = js.publish("odd.jobs.default", "not json")?
   let _ = js.publish("odd.later.default", "not json either")?
-  assert_eq(claim("default", 5)?.len(), 0)
-  assert_eq((queue.counts(s)?)["default/dead"] ?? 0, 2)
+
+  // NATS says a message is kept a moment before the readers can see it: 2
+  // times in 20,000, the first look finds nothing. A worker looks again,
+  // and so does this.
+  let from = time.now_ms()
+  var dead = 0
+  while dead < 2 and time.now_ms() - from < 10_000 {
+    assert_eq(claim("default", 5)?.len(), 0)
+    dead = (queue.counts(s)?)["default/dead"] ?? 0
+  }
+  assert_eq(dead, 2)
   c.close()
   closed(s)
 }
