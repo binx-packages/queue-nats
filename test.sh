@@ -5,7 +5,7 @@
 # NATS 2.12 by default; another with NATS_VERSION=2.10 ./test.sh, and
 # 2.10, 2.11 and 2.12, one after the other, with ./test.sh --all.
 #
-# The server listens on 127.0.0.1:54322.
+# The server listens on 127.0.0.1:24322.
 set -eu
 cd "$(dirname "$0")"
 
@@ -25,7 +25,7 @@ esac
 
 name=binx-queue-nats-test
 docker rm -fv "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" -p 127.0.0.1:54322:4222 "$image" -js >/dev/null
+docker run -d --name "$name" -p 127.0.0.1:24322:4222 "$image" -js >/dev/null
 
 # KEEP=1 leaves the server running afterwards, to run single test files.
 if [ -z "${KEEP:-}" ]; then
@@ -34,7 +34,7 @@ fi
 
 # Ready when it says hello.
 tries=0
-until printf 'PING\r\n' | nc -w 2 127.0.0.1 54322 2>/dev/null | grep -q '^INFO'; do
+until printf 'PING\r\n' | nc -w 2 127.0.0.1 24322 2>/dev/null | grep -q '^INFO'; do
   tries=$((tries + 1))
   if [ "$tries" -gt 60 ]; then
     echo "test.sh: NATS didn't start" >&2
