@@ -7,19 +7,19 @@
       "sha256": "4b56fa4a99d982223bb5bdf7757f5c61f03c57220b397f76c6703cf993103eb1"
     },
     "github.com/binx-packages/nats": {
-      "version": "v0.3.1",
-      "commit": "7a835c2c919c7fdefa053faceafbb9e1efa987fe",
+      "version": "v0.3.2",
+      "commit": "721c7ceab69b835b00ab0afbd9b757df937452c5",
       "sha256": "ed13b8a880440a5589c785ba7050a1f237221a51bd82d584a9587f05c7934a16"
     },
     "github.com/binx-packages/postgres": {
-      "version": "v0.2.0",
-      "commit": "4711463bcbc5af92e4c6c4d0c2bf50d5f947810b",
-      "sha256": "823175bbd530fccc82450a92695fbb8c60919a93e30f25d7d17dc6b5a62a27e7"
+      "version": "v0.3.0",
+      "commit": "cb17cb8a01ad11a6ae609be0090baf83b52c8748",
+      "sha256": "5638d5ff7c87ea8d0cec5839a6cffbc35b2ee616402a5b33fe9f612c4c753b98"
     },
     "github.com/binx-packages/queue": {
-      "version": "v0.3.0",
-      "commit": "e61ed76339919f3bc7052984d5a126317bd3a78d",
-      "sha256": "69bbd9998c92372031b175f1ccb8e3fa4638fd66a4087d520a3befba0e97a321"
+      "version": "v0.3.4",
+      "commit": "b26e139925d1724cfa23773da80fdfdc13591b8c",
+      "sha256": "4455ecd2c42224bab5f439f6d7a20004b6b56d0cfa15dd823ed34ee41713d22a"
     }
   }
 }
