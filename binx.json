@@ -3,7 +3,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "nats": "github.com/binx-packages/nats@0.3.2",
-    "queue": "github.com/binx-packages/queue@wip"
+    "queue": "github.com/binx-packages/queue@0.3.6"
   },
   "permissions": {
     "nats": [
