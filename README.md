@@ -74,7 +74,7 @@ JetStream keeps messages, not a table of jobs: it can't look one up by the queue
 | Done | The message is acknowledged, and waits for the server to record it |
 | Tried again later | Published again with the new count, errors and delay; then the old one is acknowledged |
 | Failed for good | Published on the `dead` subject with its last error |
-| A program that stops without closing its store | JetStream sends its jobs again 30 seconds later; past their tries, they go to the dead subject |
+| A program that stops without closing its store | JetStream sends its jobs again 30 seconds later; past their tries, they go to the dead subject, and what waits for them (a sequence, a batch) goes on |
 | A body that isn't a job | Moved to the dead subject as it is |
 
 Finished jobs aren't kept (`prune` has nothing to do).

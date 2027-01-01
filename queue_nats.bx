@@ -53,11 +53,12 @@ fn on_nats_with(url: String, stream: String) -> queue.Store! {
   }
 
   let box: Channel[Ask] = channel()
-  spawn broker(box, State(conn, js, stream, {}, {}, false))
+  let lost: Channel[queue.Job] = channel()
+  spawn broker(box, State(conn, js, stream, {}, {}, lost, false))
   spawn ticker(box)
   let hub: Channel[Tell] = channel()
   spawn wake_hub(hub)
-  nats_store(box, hub)
+  nats_store(box, hub, lost)
 }
 
 /*
@@ -117,7 +118,7 @@ private fn job_of(b: Body, attempt: Int) -> queue.Job {
   through what it came with, so one process keeping them all means a
   finish from any worker reaches it).
 */
-private fn nats_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store {
+private fn nats_store(box: Channel[Ask], hub: Channel[Tell], lost: Channel[queue.Job]) -> queue.Store {
   queue.Store(
     "nats",
     // push
@@ -203,7 +204,21 @@ private fn nats_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store {
       let _ = reply.receive()
       hub.send(Quit)
     },
+    // lost
+    fn() -> List[queue.Job]! { lost_since(lost) },
   )
+}
+
+// The jobs given to the dead ones by a claim since the last time this was
+// asked: a worker sees to what follows them (their sequence, their batch).
+private fn lost_since(lost: Channel[queue.Job]) -> List[queue.Job] {
+  var out: List[queue.Job] = []
+  while true {
+    match lost.receive_within(0).value() {
+      some(j) -> out.push(j)
+      none -> return out
+    }
+  }
 }
 
 // A job's id: random, positive, and safe as a JSON number everywhere.
@@ -267,6 +282,9 @@ type State {
   queues: Map[String, Bool]
 
   held: Map[Int, Held]
+
+  // Where the jobs that a claim found past their tries are told.
+  lost: Channel[queue.Job]
 
   // Closed by the store's close: every later ask is answered Unavailable.
   stopped: Bool
@@ -494,6 +512,7 @@ private fn claim(st: State, name: String, n: Int) -> Claimed! {
             gone.last_error = "its worker stopped while running it"
             let _ = next.js.publish(subject(next, "dead", name), json.encode(gone))?
             m.ack()?
+            next.lost.send(job_of(gone, gone.base))
           } else {
             let j = job_of(b, attempt)
             held[j.id] = Held(m, j.timeout_ms, time.now_ms() + j.timeout_ms)
